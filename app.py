@@ -2,19 +2,24 @@ import re
 import sqlite3
 from pathlib import Path
 from datetime import datetime
+import io
 
 import pandas as pd
 import streamlit as st
 
-#Spg2CwChLZWpCaPh kill 2086
+
+# ==================== НАСТРОЙКИ БАЗЫ ДАННЫХ ====================
+
 DB_PATH = Path("companies.db")
 
 
 def normalize_company_name(name: str) -> str:
+    """Нормализует название компании для поиска и проверки дубликатов."""
     return " ".join((name or "").strip().lower().split())
 
 
 def init_db():
+    """Инициализирует базу данных и создаёт таблицу, если её нет."""
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
 
@@ -45,10 +50,12 @@ def init_db():
 
 
 def get_connection():
+    """Возвращает соединение с базой данных."""
     return sqlite3.connect(DB_PATH)
 
 
 def company_exists(normalized_company_name: str, company_id: int | None = None) -> bool:
+    """Проверяет, существует ли компания с таким нормализованным названием."""
     conn = get_connection()
     cur = conn.cursor()
 
@@ -69,6 +76,7 @@ def company_exists(normalized_company_name: str, company_id: int | None = None) 
 
 
 def add_company(data: dict):
+    """Добавляет новую компанию в базу данных."""
     normalized_company_name = normalize_company_name(data["company_name"])
 
     if company_exists(normalized_company_name):
@@ -121,6 +129,7 @@ def add_company(data: dict):
 
 
 def update_company(company_id: int, data: dict):
+    """Обновляет данные компании по её ID."""
     normalized_company_name = normalize_company_name(data["company_name"])
 
     if company_exists(normalized_company_name, company_id=company_id):
@@ -171,6 +180,7 @@ def update_company(company_id: int, data: dict):
 
 
 def delete_company(company_id: int):
+    """Удаляет компанию по ID."""
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("DELETE FROM companies WHERE id = ?", (company_id,))
@@ -179,6 +189,7 @@ def delete_company(company_id: int):
 
 
 def clear_all_companies():
+    """Удаляет все компании из базы и сбрасывает счётчик ID."""
     conn = get_connection()
     cur = conn.cursor()
     cur.execute("DELETE FROM companies")
@@ -188,6 +199,7 @@ def clear_all_companies():
 
 
 def load_companies() -> pd.DataFrame:
+    """Загружает все компании из базы в DataFrame с понятными названиями колонок."""
     conn = get_connection()
     df = pd.read_sql_query(
         """
@@ -215,7 +227,36 @@ def load_companies() -> pd.DataFrame:
     return df
 
 
+def export_to_excel(df: pd.DataFrame) -> bytes:
+    """
+    Экспортирует DataFrame в Excel-файл с автонастройкой ширины колонок.
+    Возвращает файл в виде байтов для скачивания.
+    """
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        df.to_excel(writer, index=False, sheet_name='Организации')
+        
+        # Автоматическая настройка ширины колонок
+        worksheet = writer.sheets['Организации']
+        for column in worksheet.columns:
+            max_length = 0
+            column_letter = column[0].column_letter
+            for cell in column:
+                try:
+                    if len(str(cell.value)) > max_length:
+                        max_length = len(str(cell.value))
+                except:
+                    pass
+            adjusted_width = min(max_length + 2, 50)
+            worksheet.column_dimensions[column_letter].width = adjusted_width
+    
+    return output.getvalue()
+
+
+# ==================== ИМПОРТ ====================
+
 def find_first_existing_value(row, possible_columns):
+    """Ищет первое непустое значение в списке возможных колонок."""
     for col in possible_columns:
         if col in row.index:
             value = row.get(col, "")
@@ -227,6 +268,7 @@ def find_first_existing_value(row, possible_columns):
 
 
 def import_dataframe(df: pd.DataFrame):
+    """Импортирует данные из DataFrame в базу."""
     imported = 0
     skipped = 0
     skipped_names = []
@@ -328,6 +370,7 @@ def import_dataframe(df: pd.DataFrame):
 
 
 def google_sheet_to_csv_url(url: str) -> str:
+    """Преобразует URL Google Sheets в ссылку для скачивания CSV."""
     sheet_id_match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
     gid_match = re.search(r"gid=([0-9]+)", url)
 
@@ -341,17 +384,22 @@ def google_sheet_to_csv_url(url: str) -> str:
 
 
 def import_excel(uploaded_file):
+    """Импортирует данные из загруженного Excel-файла."""
     df = pd.read_excel(uploaded_file)
     return import_dataframe(df)
 
 
 def import_google_sheet(sheet_url: str):
+    """Импортирует данные из Google Sheets по ссылке."""
     csv_url = google_sheet_to_csv_url(sheet_url)
     df = pd.read_csv(csv_url)
     return import_dataframe(df)
 
 
+# ==================== UI ФОРМЫ ====================
+
 def company_form(defaults=None):
+    """Создаёт форму для добавления/редактирования компании."""
     defaults = defaults or {}
 
     with st.form("company_form"):
@@ -452,6 +500,8 @@ def company_form(defaults=None):
         "extra_info": extra_info,
     }
 
+
+# ==================== ОСНОВНАЯ ФУНКЦИЯ ====================
 
 def main():
     st.set_page_config(
@@ -639,14 +689,35 @@ def main():
         st.subheader("Экспорт")
 
         export_df = load_companies()
-        csv = export_df.to_csv(index=False).encode("utf-8-sig")
 
-        st.download_button(
-            "Скачать CSV",
-            data=csv,
-            file_name="organizations_export.csv",
-            mime="text/csv",
-        )
+        if export_df.empty:
+            st.info("Нет данных для экспорта.")
+        else:
+            col1, col2 = st.columns(2)
+
+            with col1:
+                # Экспорт в CSV
+                csv = export_df.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    "📄 Скачать CSV",
+                    data=csv,
+                    file_name=f"organizations_export_{datetime.now().strftime('%Y-%m-%d')}.csv",
+                    mime="text/csv",
+                    use_container_width=True,
+                )
+
+            with col2:
+                # Экспорт в Excel
+                excel_data = export_to_excel(export_df)
+                st.download_button(
+                    "📊 Скачать Excel",
+                    data=excel_data,
+                    file_name=f"organizations_export_{datetime.now().strftime('%Y-%m-%d')}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+
+            st.caption(f"Всего записей для экспорта: **{len(export_df)}**")
 
 
 if __name__ == "__main__":
