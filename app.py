@@ -1,16 +1,50 @@
 import re
-import sqlite3
+import os
 from pathlib import Path
 from datetime import datetime
 import io
 
 import pandas as pd
 import streamlit as st
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 
 
 # ==================== НАСТРОЙКИ БАЗЫ ДАННЫХ ====================
 
-DB_PATH = Path("companies.db")
+APP_DIR = Path(__file__).resolve().parent
+LOCAL_DATA_DIR = Path(os.getenv("APP_DATA_DIR", APP_DIR / "data"))
+LOCAL_DATA_DIR.mkdir(parents=True, exist_ok=True)
+DB_PATH = LOCAL_DATA_DIR / "companies.db"
+
+
+def get_database_url() -> str:
+    """Берёт адрес облачной БД из окружения/секретов или включает локальный SQLite."""
+    database_url = os.getenv("DATABASE_URL", "").strip()
+
+    if not database_url:
+        try:
+            database_url = str(st.secrets.get("DATABASE_URL", "")).strip()
+        except (FileNotFoundError, KeyError):
+            database_url = ""
+
+    # Некоторые облачные сервисы всё ещё выдают устаревший префикс.
+    if database_url.startswith("postgres://"):
+        database_url = database_url.replace("postgres://", "postgresql+psycopg://", 1)
+    elif database_url.startswith("postgresql://"):
+        database_url = database_url.replace("postgresql://", "postgresql+psycopg://", 1)
+
+    return database_url or f"sqlite:///{DB_PATH.as_posix()}"
+
+
+@st.cache_resource
+def get_engine():
+    """Создаёт один пул подключений на всё приложение."""
+    database_url = get_database_url()
+    kwargs = {"pool_pre_ping": True}
+    if database_url.startswith("sqlite"):
+        kwargs["connect_args"] = {"check_same_thread": False}
+    return create_engine(database_url, **kwargs)
 
 
 def normalize_company_name(name: str) -> str:
@@ -20,12 +54,15 @@ def normalize_company_name(name: str) -> str:
 
 def init_db():
     """Инициализирует базу данных и создаёт таблицу, если её нет."""
-    conn = sqlite3.connect(DB_PATH)
-    cur = conn.cursor()
-
-    cur.execute("""
+    id_column = (
+        "INTEGER PRIMARY KEY AUTOINCREMENT"
+        if get_engine().dialect.name == "sqlite"
+        else "BIGSERIAL PRIMARY KEY"
+    )
+    with get_engine().begin() as conn:
+        conn.execute(text(f"""
         CREATE TABLE IF NOT EXISTS companies (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {id_column},
             company_name TEXT NOT NULL,
             normalized_company_name TEXT NOT NULL UNIQUE,
             address TEXT,
@@ -43,36 +80,18 @@ def init_db():
             created_at TEXT,
             updated_at TEXT
         )
-    """)
-
-    conn.commit()
-    conn.close()
-
-
-def get_connection():
-    """Возвращает соединение с базой данных."""
-    return sqlite3.connect(DB_PATH)
+    """))
 
 
 def company_exists(normalized_company_name: str, company_id: int | None = None) -> bool:
     """Проверяет, существует ли компания с таким нормализованным названием."""
-    conn = get_connection()
-    cur = conn.cursor()
-
-    if company_id:
-        cur.execute(
-            "SELECT id FROM companies WHERE normalized_company_name = ? AND id != ?",
-            (normalized_company_name, company_id),
-        )
-    else:
-        cur.execute(
-            "SELECT id FROM companies WHERE normalized_company_name = ?",
-            (normalized_company_name,),
-        )
-
-    result = cur.fetchone()
-    conn.close()
-    return result is not None
+    sql = "SELECT id FROM companies WHERE normalized_company_name = :name"
+    params = {"name": normalized_company_name}
+    if company_id is not None:
+        sql += " AND id != :company_id"
+        params["company_id"] = company_id
+    with get_engine().connect() as conn:
+        return conn.execute(text(sql), params).first() is not None
 
 
 def add_company(data: dict):
@@ -84,9 +103,21 @@ def add_company(data: dict):
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("""
+    params = {
+        "company_name": data["company_name"].strip(),
+        "normalized_company_name": normalized_company_name,
+        **{key: data.get(key, "") for key in (
+            "address", "contact_person", "contact_phone", "manager_info",
+            "website", "email", "specialties", "foreign_students_places",
+            "disabled_students_places", "career_events_participation",
+            "employed_practice_count", "extra_info",
+        )},
+        "created_at": now,
+        "updated_at": now,
+    }
+    try:
+        with get_engine().begin() as conn:
+            conn.execute(text("""
         INSERT INTO companies (
             company_name,
             normalized_company_name,
@@ -105,27 +136,16 @@ def add_company(data: dict):
             created_at,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        data["company_name"].strip(),
-        normalized_company_name,
-        data.get("address", ""),
-        data.get("contact_person", ""),
-        data.get("contact_phone", ""),
-        data.get("manager_info", ""),
-        data.get("website", ""),
-        data.get("email", ""),
-        data.get("specialties", ""),
-        data.get("foreign_students_places", ""),
-        data.get("disabled_students_places", ""),
-        data.get("career_events_participation", ""),
-        data.get("employed_practice_count", ""),
-        data.get("extra_info", ""),
-        now,
-        now,
-    ))
-    conn.commit()
-    conn.close()
+        VALUES (
+            :company_name, :normalized_company_name, :address, :contact_person,
+            :contact_phone, :manager_info, :website, :email, :specialties,
+            :foreign_students_places, :disabled_students_places,
+            :career_events_participation, :employed_practice_count, :extra_info,
+            :created_at, :updated_at
+        )
+    """), params)
+    except IntegrityError as exc:
+        raise ValueError("Такая организация уже есть в базе.") from exc
 
 
 def update_company(company_id: int, data: dict):
@@ -137,72 +157,60 @@ def update_company(company_id: int, data: dict):
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("""
+    params = {
+        "company_id": company_id,
+        "company_name": data["company_name"].strip(),
+        "normalized_company_name": normalized_company_name,
+        **{key: data.get(key, "") for key in (
+            "address", "contact_person", "contact_phone", "manager_info",
+            "website", "email", "specialties", "foreign_students_places",
+            "disabled_students_places", "career_events_participation",
+            "employed_practice_count", "extra_info",
+        )},
+        "updated_at": now,
+    }
+    try:
+        with get_engine().begin() as conn:
+            conn.execute(text("""
         UPDATE companies
-        SET company_name = ?,
-            normalized_company_name = ?,
-            address = ?,
-            contact_person = ?,
-            contact_phone = ?,
-            manager_info = ?,
-            website = ?,
-            email = ?,
-            specialties = ?,
-            foreign_students_places = ?,
-            disabled_students_places = ?,
-            career_events_participation = ?,
-            employed_practice_count = ?,
-            extra_info = ?,
-            updated_at = ?
-        WHERE id = ?
-    """, (
-        data["company_name"].strip(),
-        normalized_company_name,
-        data.get("address", ""),
-        data.get("contact_person", ""),
-        data.get("contact_phone", ""),
-        data.get("manager_info", ""),
-        data.get("website", ""),
-        data.get("email", ""),
-        data.get("specialties", ""),
-        data.get("foreign_students_places", ""),
-        data.get("disabled_students_places", ""),
-        data.get("career_events_participation", ""),
-        data.get("employed_practice_count", ""),
-        data.get("extra_info", ""),
-        now,
-        company_id,
-    ))
-    conn.commit()
-    conn.close()
+        SET company_name = :company_name,
+            normalized_company_name = :normalized_company_name,
+            address = :address,
+            contact_person = :contact_person,
+            contact_phone = :contact_phone,
+            manager_info = :manager_info,
+            website = :website,
+            email = :email,
+            specialties = :specialties,
+            foreign_students_places = :foreign_students_places,
+            disabled_students_places = :disabled_students_places,
+            career_events_participation = :career_events_participation,
+            employed_practice_count = :employed_practice_count,
+            extra_info = :extra_info,
+            updated_at = :updated_at
+        WHERE id = :company_id
+    """), params)
+    except IntegrityError as exc:
+        raise ValueError("Организация с таким названием уже есть в базе.") from exc
 
 
 def delete_company(company_id: int):
     """Удаляет компанию по ID."""
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM companies WHERE id = ?", (company_id,))
-    conn.commit()
-    conn.close()
+    with get_engine().begin() as conn:
+        conn.execute(text("DELETE FROM companies WHERE id = :id"), {"id": company_id})
 
 
 def clear_all_companies():
-    """Удаляет все компании из базы и сбрасывает счётчик ID."""
-    conn = get_connection()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM companies")
-    cur.execute("DELETE FROM sqlite_sequence WHERE name = 'companies'")
-    conn.commit()
-    conn.close()
+    """Удаляет все компании из базы."""
+    with get_engine().begin() as conn:
+        conn.execute(text("DELETE FROM companies"))
 
 
 def load_companies() -> pd.DataFrame:
     """Загружает все компании из базы в DataFrame с понятными названиями колонок."""
-    conn = get_connection()
-    df = pd.read_sql_query(
-        """
+    with get_engine().connect() as conn:
+        return pd.read_sql_query(
+        text("""
         SELECT
             id AS '№',
             company_name AS 'Название организации',
@@ -220,11 +228,9 @@ def load_companies() -> pd.DataFrame:
             extra_info AS 'Дополнительная информация'
         FROM companies
         ORDER BY id
-        """,
+        """),
         conn,
     )
-    conn.close()
-    return df
 
 
 def export_to_excel(df: pd.DataFrame) -> bytes:
@@ -245,7 +251,7 @@ def export_to_excel(df: pd.DataFrame) -> bytes:
                 try:
                     if len(str(cell.value)) > max_length:
                         max_length = len(str(cell.value))
-                except:
+                except (TypeError, ValueError):
                     pass
             adjusted_width = min(max_length + 2, 50)
             worksheet.column_dimensions[column_letter].width = adjusted_width
@@ -543,7 +549,9 @@ def main():
         if search:
             search_lower = search.lower()
             mask = filtered.astype(str).apply(
-                lambda row: row.str.lower().str.contains(search_lower, na=False).any(),
+                lambda row: row.str.lower().str.contains(
+                    search_lower, na=False, regex=False
+                ).any(),
                 axis=1,
             )
             filtered = filtered[mask]
@@ -554,7 +562,7 @@ def main():
                 filtered["Для каких специальностей"]
                 .astype(str)
                 .str.lower()
-                .str.contains(specialty_search_lower, na=False)
+                .str.contains(specialty_search_lower, na=False, regex=False)
             ]
 
         st.write(f"Найдено записей: **{len(filtered)}**")
@@ -588,13 +596,12 @@ def main():
         selected_label = st.selectbox("Выберите организацию", list(company_options.keys()))
         selected_id = company_options[selected_label]
 
-        conn = get_connection()
-        row = pd.read_sql_query(
-            "SELECT * FROM companies WHERE id = ?",
-            conn,
-            params=(selected_id,),
-        ).iloc[0].to_dict()
-        conn.close()
+        with get_engine().connect() as conn:
+            row = pd.read_sql_query(
+                text("SELECT * FROM companies WHERE id = :id"),
+                conn,
+                params={"id": selected_id},
+            ).iloc[0].to_dict()
 
         defaults = {
             "company_name": row.get("company_name", ""),
@@ -624,7 +631,12 @@ def main():
 
         st.divider()
 
-        if st.button("Удалить организацию", type="secondary"):
+        confirm_delete = st.checkbox("Подтверждаю удаление выбранной организации")
+        if st.button(
+            "Удалить организацию",
+            type="secondary",
+            disabled=not confirm_delete,
+        ):
             delete_company(selected_id)
             st.warning("Организация удалена.")
             st.rerun()
@@ -666,12 +678,15 @@ def main():
 
         if uploaded_file:
             if st.button("Импортировать Excel"):
-                imported, skipped, skipped_names = import_excel(uploaded_file)
-                st.success(f"Добавлено: {imported}. Пропущено дублей/пустых строк: {skipped}.")
-                if skipped_names:
-                    with st.expander("Что было пропущено"):
-                        st.write(skipped_names[:200])
-                st.rerun()
+                try:
+                    imported, skipped, skipped_names = import_excel(uploaded_file)
+                    st.success(f"Добавлено: {imported}. Пропущено дублей/пустых строк: {skipped}.")
+                    if skipped_names:
+                        with st.expander("Что было пропущено"):
+                            st.write(skipped_names[:200])
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Не получилось импортировать Excel: {e}")
 
         st.divider()
         st.subheader("Очистить базу")
