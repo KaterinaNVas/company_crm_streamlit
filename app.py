@@ -212,20 +212,20 @@ def load_companies() -> pd.DataFrame:
         return pd.read_sql_query(
         text("""
         SELECT
-            id AS '№',
-            company_name AS 'Название организации',
-            address AS 'Адрес',
-            contact_person AS 'ФИО контактного лица, должность',
-            contact_phone AS 'Телефон',
-            manager_info AS 'ФИО руководителя, должность',
-            website AS 'Ссылка на сайт',
-            email AS 'Почта',
-            specialties AS 'Для каких специальностей',
-            foreign_students_places AS 'Места для иностранных студентов',
-            disabled_students_places AS 'Места для студентов с инвалидностью, ОВЗ',
-            career_events_participation AS 'Участие в карьерных мероприятиях',
-            employed_practice_count AS 'Кол-во трудоустроенных, практика',
-            extra_info AS 'Дополнительная информация'
+            id AS "№",
+            company_name AS "Название организации",
+            address AS "Адрес",
+            contact_person AS "ФИО контактного лица, должность",
+            contact_phone AS "Телефон",
+            manager_info AS "ФИО руководителя, должность",
+            website AS "Ссылка на сайт",
+            email AS "Почта",
+            specialties AS "Для каких специальностей",
+            foreign_students_places AS "Места для иностранных студентов",
+            disabled_students_places AS "Места для студентов с инвалидностью, ОВЗ",
+            career_events_participation AS "Участие в карьерных мероприятиях",
+            employed_practice_count AS "Кол-во трудоустроенных, практика",
+            extra_info AS "Дополнительная информация"
         FROM companies
         ORDER BY id
         """),
